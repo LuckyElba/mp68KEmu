@@ -37,3 +37,7 @@ ctest --preset vs2026-release
 ## Documentation
 
 - [mp68KEmu User & Developer Manual](docs/mp68KEmu_Manual.md) — complete CLI, interactive monitor, MC68000 core, exceptions/interrupts, memory bus/UART, disassembler, and C++23 library API reference.
+
+## License
+
+mp68KEmu is released under the PeggSoft Permissive Attribution License. It may be used, modified, distributed, and used commercially for any lawful purpose, provided attribution to D. Matthew Pegg / PeggSoft and a reference to the original source repository are retained. See [LICENSE](LICENSE) for the full terms.
