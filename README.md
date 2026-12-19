@@ -1,0 +1,39 @@
+# mp68KEmu
+
+Standalone C++23 Motorola 68000 (`MC68000`) CPU core emulator, disassembler, RAM/ROM/UART bus, portable CLI/monitor (`mp68k_emu`), and unit test suite (`mp68k_emu_tests`).
+
+## Features
+
+- **MC68000 CPU Core (`mp68k_core`)**: Full 68000 instruction set (`ops_data`, `ops_arith`, `ops_logic`, `ops_branch`), Supervisor/User stack switching, exception frames, and autovector/vectored interrupts.
+- **Disassembler**: Decodes 68000 machine code directly from any `m68k::Bus`.
+- **Clean Memory Bus (`FlatMemoryBus`)**: Configurable 24-bit flat RAM (default 1 MiB), read-only ROM mounting, optional Boot ROM 8-byte reset vector overlay, raw binary & Motorola S-Record loaders, and minimal memory-mapped UART (`$FF0000` TX, `$FF0002` Status, `$FF0004` RX).
+- **Portable CLI & Interactive Monitor (`mp68k_emu`)**: Run binaries, S-Records, or ROM images headless with `--run`/`--trace`, or inspect/step interactively (`r`, `s`, `c`, `d`, `m`, `pc`, `reset`, `map`).
+
+## Building & Testing
+
+Requires CMake 3.25+ and a C++23 compiler (presets in `CMakePresets.json`).
+
+```powershell
+cmake --preset vs2026
+cmake --build --preset vs2026-release
+ctest --preset vs2026-release
+# or directly:
+.\build\Release\mp68k_emu_tests.exe
+```
+
+## Usage
+
+```powershell
+# Run an S-Record program to STOP/HALT
+.\build\Release\mp68k_emu.exe --srec program.srec --run
+
+# Run a raw binary loaded at $001000 with instruction trace
+.\build\Release\mp68k_emu.exe --bin program.bin --load 1000 --pc 1000 --run --trace
+
+# Launch interactive monitor with a mounted ROM
+.\build\Release\mp68k_emu.exe --boot-rom BOOT.ROM --rom-base E00000
+```
+
+## Documentation
+
+- [mp68KEmu User & Developer Manual](docs/mp68KEmu_Manual.md) — complete CLI, interactive monitor, MC68000 core, exceptions/interrupts, memory bus/UART, disassembler, and C++23 library API reference.

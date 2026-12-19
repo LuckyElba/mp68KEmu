@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+out/
+CMakeUserPresets.json
+
+# IDE / Editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Compiled objects & debug symbols
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+
+# Emulator runtime captures & assembler scratch outputs
+*.bmp
+*.wav
+*.lst
+*.srec
+*.log
