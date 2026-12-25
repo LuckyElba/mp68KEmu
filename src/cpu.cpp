@@ -724,7 +724,7 @@ u32 Cpu::calc_brief_index(u32 base_addr)
     const u32 raw_idx = is_addr_idx ? regs_.a[xreg] : regs_.d[xreg];
     const i32 idx = is_long_idx ? static_cast<i32>(raw_idx) : static_cast<i32>(static_cast<i16>(raw_idx & 0xFFFFU));
 
-    return mask_addr24(static_cast<u32>(static_cast<i32>(base_addr) + disp + idx));
+    return static_cast<u32>(static_cast<i32>(base_addr) + disp + idx);
 }
 
 EaLocation Cpu::resolve_ea(u8 mode, u8 reg, Size s)
@@ -872,11 +872,11 @@ u32 Cpu::calc_control_ea(u8 mode, u8 reg)
     switch (mode)
     {
     case 2U:
-        return mask_addr24(regs_.a[reg]);
+        return regs_.a[reg];
     case 5U:
     {
         const i32 disp = static_cast<i16>(fetch16());
-        return mask_addr24(static_cast<u32>(static_cast<i32>(regs_.a[reg]) + disp));
+        return static_cast<u32>(static_cast<i32>(regs_.a[reg]) + disp);
     }
     case 6U:
         return calc_brief_index(regs_.a[reg]);
@@ -884,14 +884,14 @@ u32 Cpu::calc_control_ea(u8 mode, u8 reg)
         switch (reg)
         {
         case 0U:
-            return mask_addr24(static_cast<u32>(static_cast<i32>(static_cast<i16>(fetch16()))));
+            return static_cast<u32>(static_cast<i32>(static_cast<i16>(fetch16())));
         case 1U:
-            return mask_addr24(fetch32());
+            return fetch32();
         case 2U:
         {
             const u32 pc_base = regs_.pc;
             const i32 disp = static_cast<i16>(fetch16());
-            return mask_addr24(static_cast<u32>(static_cast<i32>(pc_base) + disp));
+            return static_cast<u32>(static_cast<i32>(pc_base) + disp);
         }
         case 3U:
         {

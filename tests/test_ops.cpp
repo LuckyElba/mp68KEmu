@@ -98,6 +98,28 @@ M68K_TEST(DataMovementOps)
     rig.run_seq({0x4E56U, 0xFFF8U, 0x4E5EU}, 2U); // LINK A6, #-8; UNLK A6
     EXPECT_EQ(r.a[6], 0x11223344U);
     EXPECT_EQ(r.a[7], 0x00080000U);
+
+    // 32-bit LEA / PEA effective addresses must not be truncated to 24 bits
+    r.a[7] = 0x00080000U;
+    rig.run_seq({0x4878U, 0xFFFFU}); // PEA (-1).W
+    EXPECT_EQ(r.a[7], 0x0007FFFCU);
+    EXPECT_EQ(rig.bus.read32(r.a[7]), 0xFFFFFFFFU);
+
+    rig.run_seq({0x4879U, 0x8000U, 0x03E9U}); // PEA $800003E9.L
+    EXPECT_EQ(r.a[7], 0x0007FFF8U);
+    EXPECT_EQ(rig.bus.read32(r.a[7]), 0x800003E9U);
+
+    rig.run_seq({0x41F8U, 0xFFFFU}); // LEA (-1).W, A0
+    EXPECT_EQ(r.a[0], 0xFFFFFFFFU);
+
+    r.a[0] = 0x00000000U;
+    rig.run_seq({0x43E8U, 0xFFFCU}); // LEA (-4, A0), A1
+    EXPECT_EQ(r.a[1], 0xFFFFFFFCU);
+
+    r.a[0] = 0x80000000U;
+    r.d[0] = 0x00000100U;
+    rig.run_seq({0x45F0U, 0x0800U}); // LEA (0, A0, D0.L), A2
+    EXPECT_EQ(r.a[2], 0x80000100U);
 }
 
 M68K_TEST(ArithmeticAndBcdOps)

@@ -65,7 +65,7 @@ u32 Cpu::op_jmp(u16 op)
 {
     const u8 mode = static_cast<u8>((op >> 3U) & 7U);
     const u8 reg = static_cast<u8>(op & 7U);
-    regs_.pc = calc_control_ea(mode, reg);
+    regs_.pc = mask_addr24(calc_control_ea(mode, reg));
     return 8U;
 }
 
@@ -73,7 +73,7 @@ u32 Cpu::op_jsr(u16 op)
 {
     const u8 mode = static_cast<u8>((op >> 3U) & 7U);
     const u8 reg = static_cast<u8>(op & 7U);
-    const u32 target = calc_control_ea(mode, reg);
+    const u32 target = mask_addr24(calc_control_ea(mode, reg));
     push32(regs_.pc);
     regs_.pc = target;
     return 16U;
