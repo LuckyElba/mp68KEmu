@@ -5,6 +5,8 @@
 #include "m68k/types.hpp"
 
 #include <array>
+#include <bit>
+#include <cstring>
 
 namespace m68k
 {
@@ -84,15 +86,157 @@ private:
     static const std::array<Handler, 65536>& dispatch_table();
     static void populate_dispatch_table(std::array<Handler, 65536>& table);
 
-    // Bus & stack helpers
-    u32 read_mem(u32 addr, Size s, bool is_instr_fetch = false);
-    void write_mem(u32 addr, Size s, u32 val);
-    u16 fetch16();
-    u32 fetch32();
+    // Bus & stack helpers (inline RAM fast path)
+    [[noreturn]] void throw_address_error(u32 addr, bool is_write, bool is_instr_fetch);
+
+    u8 read_mem8(u32 addr)
+    {
+        const u32 a = mask_addr24(addr);
+        if (fast_mem_ != nullptr && a >= fast_mem_->read_start && a < fast_mem_->ram_limit) [[likely]]
+        {
+            return fast_mem_->ram[a];
+        }
+        return bus_.read8(a);
+    }
+
+    u16 read_mem16(u32 addr, bool is_instr_fetch = false)
+    {
+        const u32 a = mask_addr24(addr);
+        if ((a & 1U) != 0U) [[unlikely]]
+        {
+            throw_address_error(a, false, is_instr_fetch);
+        }
+        if (fast_mem_ != nullptr && a >= fast_mem_->read_start && (a + 2U) <= fast_mem_->ram_limit) [[likely]]
+        {
+            u16 v = 0U;
+            std::memcpy(&v, fast_mem_->ram + a, sizeof(v));
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                v = std::byteswap(v);
+            }
+            return v;
+        }
+        return bus_.read16(a);
+    }
+
+    u32 read_mem32(u32 addr, bool is_instr_fetch = false)
+    {
+        const u32 a = mask_addr24(addr);
+        if ((a & 1U) != 0U) [[unlikely]]
+        {
+            throw_address_error(a, false, is_instr_fetch);
+        }
+        if (fast_mem_ != nullptr && a >= fast_mem_->read_start && (a + 4U) <= fast_mem_->ram_limit) [[likely]]
+        {
+            u32 v = 0U;
+            std::memcpy(&v, fast_mem_->ram + a, sizeof(v));
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                v = std::byteswap(v);
+            }
+            return v;
+        }
+        return bus_.read32(a);
+    }
+
+    void write_mem8(u32 addr, u8 val)
+    {
+        const u32 a = mask_addr24(addr);
+        if (fast_mem_ != nullptr && a >= fast_mem_->write_start && a < fast_mem_->ram_limit) [[likely]]
+        {
+            fast_mem_->ram[a] = val;
+            return;
+        }
+        bus_.write8(a, val);
+    }
+
+    void write_mem16(u32 addr, u16 val)
+    {
+        const u32 a = mask_addr24(addr);
+        if ((a & 1U) != 0U) [[unlikely]]
+        {
+            throw_address_error(a, true, false);
+        }
+        if (fast_mem_ != nullptr && a >= fast_mem_->write_start && (a + 2U) <= fast_mem_->ram_limit) [[likely]]
+        {
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                val = std::byteswap(val);
+            }
+            std::memcpy(fast_mem_->ram + a, &val, sizeof(val));
+            return;
+        }
+        bus_.write16(a, val);
+    }
+
+    void write_mem32(u32 addr, u32 val)
+    {
+        const u32 a = mask_addr24(addr);
+        if ((a & 1U) != 0U) [[unlikely]]
+        {
+            throw_address_error(a, true, false);
+        }
+        if (fast_mem_ != nullptr && a >= fast_mem_->write_start && (a + 4U) <= fast_mem_->ram_limit) [[likely]]
+        {
+            if constexpr (std::endian::native == std::endian::little)
+            {
+                val = std::byteswap(val);
+            }
+            std::memcpy(fast_mem_->ram + a, &val, sizeof(val));
+            return;
+        }
+        bus_.write32(a, val);
+    }
+
+    u32 read_mem(u32 addr, Size s, bool is_instr_fetch = false)
+    {
+        if (s == Size::Byte)
+        {
+            return read_mem8(addr);
+        }
+        if (s == Size::Word)
+        {
+            return read_mem16(addr, is_instr_fetch);
+        }
+        return read_mem32(addr, is_instr_fetch);
+    }
+
+    void write_mem(u32 addr, Size s, u32 val)
+    {
+        if (s == Size::Byte)
+        {
+            write_mem8(addr, static_cast<u8>(val & 0xFFU));
+        }
+        else if (s == Size::Word)
+        {
+            write_mem16(addr, static_cast<u16>(val & 0xFFFFU));
+        }
+        else
+        {
+            write_mem32(addr, val);
+        }
+    }
+
+    u16 fetch16()
+    {
+        const u16 val = read_mem16(regs_.pc, true);
+        regs_.pc = mask_addr24(regs_.pc + 2U);
+        return val;
+    }
+
+    u32 fetch32()
+    {
+        const u32 val = read_mem32(regs_.pc, true);
+        regs_.pc = mask_addr24(regs_.pc + 4U);
+        return val;
+    }
+
     void push16(u16 val);
     void push32(u32 val);
     u16 pop16();
     u32 pop32();
+
+    u32 step_slow(const std::array<Handler, 65536>& table);
 
     // Effective address helpers
     EaLocation resolve_ea(u8 mode, u8 reg, Size s);
@@ -201,8 +345,46 @@ private:
     u32 op_line_a(u16 op);
     u32 op_line_f(u16 op);
 
+    // Specialized hot-path handlers (defined in cpu.cpp)
+    template <Size S>
+    u32 op_move_dn_dn(u16 op);
+    template <Size S>
+    u32 op_move_an_dn(u16 op);
+    template <Size S>
+    u32 op_move_imm_dn(u16 op);
+    template <Size S, u8 SrcMode>
+    u32 op_move_mem_dn(u16 op);
+    template <Size S, u8 DstMode>
+    u32 op_move_dn_mem(u16 op);
+    template <Size S>
+    u32 op_move_postinc_postinc(u16 op);
+
+    template <Size S>
+    u32 op_add_dn_dn(u16 op);
+    template <Size S>
+    u32 op_sub_dn_dn(u16 op);
+    template <Size S>
+    u32 op_cmp_dn_dn(u16 op);
+    template <Size S>
+    u32 op_addq_dn(u16 op);
+    template <Size S>
+    u32 op_subq_dn(u16 op);
+    u32 op_addq_an(u16 op);
+    u32 op_subq_an(u16 op);
+
+    u32 op_bra_short(u16 op);
+    u32 op_bra_word(u16 op);
+    u32 op_bsr_short(u16 op);
+    u32 op_bsr_word(u16 op);
+    template <Condition CC>
+    u32 op_bcc_short(u16 op);
+    template <Condition CC>
+    u32 op_bcc_word(u16 op);
+    u32 op_dbra(u16 op);
+
     Registers regs_{};
     Bus& bus_;
+    const FastMemoryView* fast_mem_{nullptr};
     u64 total_cycles_{0};
     u32 instr_pc_{0};
     u8 pending_ipl_{0};

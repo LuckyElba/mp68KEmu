@@ -559,14 +559,18 @@ int main(int argc, char* argv[])
 
     if (run_mode)
     {
-        while (!cpu.is_halted() && !cpu.is_stopped() && cpu.total_cycles() < max_cycles)
+        if (trace)
         {
-            if (trace)
+            while (!cpu.is_halted() && !cpu.is_stopped() && cpu.total_cycles() < max_cycles)
             {
                 const auto d = m68k::disassemble(bus, cpu.regs().pc);
                 std::println("[{:06X}] {}", cpu.regs().pc, d.text);
+                cpu.step();
             }
-            cpu.step();
+        }
+        else if (cpu.total_cycles() < max_cycles)
+        {
+            cpu.run_cycles(max_cycles - cpu.total_cycles());
         }
 
         const auto& r = cpu.regs();

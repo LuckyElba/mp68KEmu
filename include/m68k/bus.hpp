@@ -14,6 +14,14 @@
 
 namespace m68k
 {
+struct FastMemoryView
+{
+    u8* ram{nullptr};
+    u32 ram_limit{0};
+    u32 read_start{0};
+    u32 write_start{0};
+};
+
 class Bus
 {
 public:
@@ -37,6 +45,11 @@ public:
     virtual u8 interrupt_ack(u8 level)
     {
         return static_cast<u8>(vec::AutovectorBase + level);
+    }
+
+    virtual const FastMemoryView* fast_memory_view() const noexcept
+    {
+        return nullptr;
     }
 };
 
@@ -83,6 +96,10 @@ public:
 
     void on_reset() override;
     u8 interrupt_ack(u8 level) override;
+    const FastMemoryView* fast_memory_view() const noexcept override
+    {
+        return &fast_view_;
+    }
 
     void clear_ram();
     void load_binary(std::span<const u8> data, u32 base_addr);
@@ -137,8 +154,10 @@ private:
     bool is_uart_addr(u32 addr24) const noexcept;
     bool read_rom_byte(u32 addr24, u8& out_val) const noexcept;
     bool is_rom_addr(u32 addr24) const noexcept;
+    void refresh_fast_view() noexcept;
 
     std::vector<u8> ram_;
+    FastMemoryView fast_view_{};
     std::vector<RomRegion> roms_;
     std::optional<size_t> boot_rom_idx_;
     bool boot_overlay_active_{false};

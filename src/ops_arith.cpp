@@ -34,24 +34,19 @@ u32 Cpu::add_with_flags(u32 src, u32 dst, Size s, bool with_x, bool update_x, bo
     const bool carry = (sum >> size_bits(s)) != 0ULL;
     const bool overflow = (((a ^ sum) & (b ^ sum)) & msb) != 0ULL;
 
-    regs_.set_n((res & msb) != 0ULL);
-    if (sticky_z)
-    {
-        if (res != 0U)
-        {
-            regs_.set_z(false);
-        }
-    }
-    else
-    {
-        regs_.set_z(res == 0U);
-    }
-    regs_.set_v(overflow);
-    regs_.set_c(carry);
-    if (update_x)
-    {
-        regs_.set_x(carry);
-    }
+    const u16 clear_mask = static_cast<u16>(
+        Registers::SR_N | Registers::SR_Z | Registers::SR_V | Registers::SR_C |
+        (update_x ? Registers::SR_X : 0U));
+    const u16 z_flag = sticky_z
+        ? ((res == 0U) ? static_cast<u16>(regs_.sr & Registers::SR_Z) : 0U)
+        : ((res == 0U) ? Registers::SR_Z : 0U);
+    const u16 flags = static_cast<u16>(
+        ((res & msb) != 0ULL ? Registers::SR_N : 0U) |
+        z_flag |
+        (overflow ? Registers::SR_V : 0U) |
+        (carry ? Registers::SR_C : 0U) |
+        ((update_x && carry) ? Registers::SR_X : 0U));
+    regs_.sr = static_cast<u16>((regs_.sr & ~clear_mask) | flags);
 
     return res;
 }
@@ -70,24 +65,20 @@ u32 Cpu::sub_with_flags(u32 src, u32 dst, Size s, bool with_x, bool update_x, bo
     const bool borrow = a < (b + x_in);
     const bool overflow = (((a ^ b) & (a ^ diff)) & msb) != 0ULL;
 
-    regs_.set_n((res & msb) != 0ULL);
-    if (sticky_z)
-    {
-        if (res != 0U)
-        {
-            regs_.set_z(false);
-        }
-    }
-    else
-    {
-        regs_.set_z(res == 0U);
-    }
-    regs_.set_v(overflow);
-    regs_.set_c(borrow);
-    if (update_x && update_x_flag)
-    {
-        regs_.set_x(borrow);
-    }
+    const bool write_x = update_x && update_x_flag;
+    const u16 clear_mask = static_cast<u16>(
+        Registers::SR_N | Registers::SR_Z | Registers::SR_V | Registers::SR_C |
+        (write_x ? Registers::SR_X : 0U));
+    const u16 z_flag = sticky_z
+        ? ((res == 0U) ? static_cast<u16>(regs_.sr & Registers::SR_Z) : 0U)
+        : ((res == 0U) ? Registers::SR_Z : 0U);
+    const u16 flags = static_cast<u16>(
+        ((res & msb) != 0ULL ? Registers::SR_N : 0U) |
+        z_flag |
+        (overflow ? Registers::SR_V : 0U) |
+        (borrow ? Registers::SR_C : 0U) |
+        ((write_x && borrow) ? Registers::SR_X : 0U));
+    regs_.sr = static_cast<u16>((regs_.sr & ~clear_mask) | flags);
 
     return res;
 }

@@ -47,8 +47,14 @@ constexpr bool is_movem_mem_to_reg_ea(u8 mode, u8 reg) noexcept
 
 Cpu::Cpu(Bus& bus)
     : bus_(bus)
+    , fast_mem_(bus.fast_memory_view())
 {
     reset();
+}
+
+void Cpu::throw_address_error(u32 addr, bool is_write, bool is_instr_fetch)
+{
+    throw AddressErrorFault{addr, is_write, is_instr_fetch};
 }
 
 void Cpu::reset()
@@ -112,6 +118,43 @@ u32 Cpu::process_pending_interrupt()
     return 44U;
 }
 
+u32 Cpu::step_slow(const std::array<Handler, 65536>& table)
+{
+    if (halted_)
+    {
+        return 0U;
+    }
+
+    if (const u32 irq_cycles = process_pending_interrupt(); irq_cycles != 0U)
+    {
+        total_cycles_ += irq_cycles;
+        return irq_cycles;
+    }
+
+    if (stopped_)
+    {
+        total_cycles_ += 4U;
+        return 4U;
+    }
+
+    const bool trace_active = regs_.t();
+    exception_taken_ = false;
+    instr_pc_ = regs_.pc;
+
+    const u16 op = fetch16();
+    const Handler handler = table[op];
+    u32 cycles = (this->*handler)(op);
+
+    if (trace_active && !exception_taken_ && !halted_)
+    {
+        raise_exception(vec::Trace, regs_.pc);
+        cycles += 34U;
+    }
+
+    total_cycles_ += cycles;
+    return cycles;
+}
+
 u32 Cpu::step()
 {
     if (halted_)
@@ -121,34 +164,7 @@ u32 Cpu::step()
 
     try
     {
-        if (const u32 irq_cycles = process_pending_interrupt(); irq_cycles != 0U)
-        {
-            total_cycles_ += irq_cycles;
-            return irq_cycles;
-        }
-
-        if (stopped_)
-        {
-            total_cycles_ += 4U;
-            return 4U;
-        }
-
-        const bool trace_active = regs_.t();
-        exception_taken_ = false;
-        instr_pc_ = regs_.pc;
-
-        const u16 op = fetch16();
-        const Handler handler = dispatch_table()[op];
-        u32 cycles = (this->*handler)(op);
-
-        if (trace_active && !exception_taken_ && !halted_)
-        {
-            raise_exception(vec::Trace, regs_.pc);
-            cycles += 34U;
-        }
-
-        total_cycles_ += cycles;
-        return cycles;
+        return step_slow(dispatch_table());
     }
     catch (const AddressErrorFault& fault)
     {
@@ -169,122 +185,532 @@ u32 Cpu::step()
 
 u64 Cpu::run_cycles(u64 budget)
 {
+    const auto& table = dispatch_table();
     u64 executed = 0U;
+
     while (executed < budget && !halted_)
     {
-        const u32 c = step();
-        if (c == 0U)
+        try
         {
-            break;
+            while (executed < budget)
+            {
+                if (halted_ || stopped_ || pending_ipl_ != 0U || regs_.t()) [[unlikely]]
+                {
+                    const u32 c = step_slow(table);
+                    if (c == 0U)
+                    {
+                        return executed;
+                    }
+                    executed += c;
+                    if (stopped_ && pending_ipl_ == 0U)
+                    {
+                        return executed;
+                    }
+                    continue;
+                }
+
+                instr_pc_ = regs_.pc;
+                const u16 op = fetch16();
+                const u32 c = (this->*table[op])(op);
+                total_cycles_ += c;
+                executed += c;
+                if (stopped_ && pending_ipl_ == 0U) [[unlikely]]
+                {
+                    return executed;
+                }
+            }
         }
-        executed += c;
-        if (stopped_ && pending_ipl_ == 0U)
+        catch (const AddressErrorFault& fault)
         {
-            break;
+            if (in_address_error_)
+            {
+                halted_ = true;
+                break;
+            }
+            raise_address_error(fault);
+            if (halted_)
+            {
+                break;
+            }
+            total_cycles_ += 50U;
+            executed += 50U;
         }
     }
+
     return executed;
 }
 
 u64 Cpu::run_instructions(u64 max_instrs)
 {
+    const auto& table = dispatch_table();
     u64 count = 0U;
+
     while (count < max_instrs && !halted_)
     {
-        if (stopped_ && pending_ipl_ <= regs_.ipm() && !nmi_pending_)
+        try
         {
-            break;
+            while (count < max_instrs)
+            {
+                if (halted_ || stopped_ || pending_ipl_ != 0U || regs_.t()) [[unlikely]]
+                {
+                    if (stopped_ && pending_ipl_ <= regs_.ipm() && !nmi_pending_)
+                    {
+                        return count;
+                    }
+                    const u32 c = step_slow(table);
+                    if (c == 0U)
+                    {
+                        return count;
+                    }
+                    ++count;
+                    continue;
+                }
+
+                instr_pc_ = regs_.pc;
+                const u16 op = fetch16();
+                const u32 c = (this->*table[op])(op);
+                total_cycles_ += c;
+                ++count;
+            }
         }
-        const u32 c = step();
-        if (c == 0U)
+        catch (const AddressErrorFault& fault)
         {
-            break;
+            if (in_address_error_)
+            {
+                halted_ = true;
+                break;
+            }
+            raise_address_error(fault);
+            if (halted_)
+            {
+                break;
+            }
+            total_cycles_ += 50U;
+            ++count;
         }
-        ++count;
     }
+
     return count;
-}
-
-u32 Cpu::read_mem(u32 addr, Size s, bool is_instr_fetch)
-{
-    const u32 a = mask_addr24(addr);
-    if (s != Size::Byte && (a & 1U) != 0U)
-    {
-        throw AddressErrorFault{a, false, is_instr_fetch};
-    }
-
-    switch (s)
-    {
-    case Size::Byte:
-        return bus_.read8(a);
-    case Size::Word:
-        return bus_.read16(a);
-    case Size::Long:
-        return bus_.read32(a);
-    }
-    return 0U;
-}
-
-void Cpu::write_mem(u32 addr, Size s, u32 val)
-{
-    const u32 a = mask_addr24(addr);
-    if (s != Size::Byte && (a & 1U) != 0U)
-    {
-        throw AddressErrorFault{a, true, false};
-    }
-
-    switch (s)
-    {
-    case Size::Byte:
-        bus_.write8(a, static_cast<u8>(val & 0xFFU));
-        break;
-    case Size::Word:
-        bus_.write16(a, static_cast<u16>(val & 0xFFFFU));
-        break;
-    case Size::Long:
-        bus_.write32(a, val);
-        break;
-    }
-}
-
-u16 Cpu::fetch16()
-{
-    const u16 val = static_cast<u16>(read_mem(regs_.pc, Size::Word, true));
-    regs_.pc = mask_addr24(regs_.pc + 2U);
-    return val;
-}
-
-u32 Cpu::fetch32()
-{
-    const u32 val = read_mem(regs_.pc, Size::Long, true);
-    regs_.pc = mask_addr24(regs_.pc + 4U);
-    return val;
 }
 
 void Cpu::push16(u16 val)
 {
     regs_.a[7] -= 2U;
-    write_mem(regs_.a[7], Size::Word, val);
+    write_mem16(regs_.a[7], val);
 }
 
 void Cpu::push32(u32 val)
 {
     regs_.a[7] -= 4U;
-    write_mem(regs_.a[7], Size::Long, val);
+    write_mem32(regs_.a[7], val);
 }
 
 u16 Cpu::pop16()
 {
-    const u16 val = static_cast<u16>(read_mem(regs_.a[7], Size::Word, false));
+    const u16 val = read_mem16(regs_.a[7], false);
     regs_.a[7] += 2U;
     return val;
 }
 
 u32 Cpu::pop32()
 {
-    const u32 val = read_mem(regs_.a[7], Size::Long, false);
+    const u32 val = read_mem32(regs_.a[7], false);
     regs_.a[7] += 4U;
     return val;
+}
+
+namespace
+{
+template <Size S>
+constexpr u32 ea_step_bytes(u8 reg) noexcept
+{
+    if constexpr (S == Size::Byte)
+    {
+        return (reg == 7U) ? 2U : 1U;
+    }
+    return size_bytes(S);
+}
+
+template <Size S>
+void write_dn_val(Registers& regs, u8 dn, u32 val) noexcept
+{
+    if constexpr (S == Size::Long)
+    {
+        regs.d[dn] = val;
+    }
+    else
+    {
+        constexpr u32 mask = size_mask(S);
+        regs.d[dn] = (regs.d[dn] & ~mask) | (val & mask);
+    }
+}
+
+template <Size S>
+u32 add_with_flags_fast(Registers& regs, u32 src, u32 dst) noexcept
+{
+    constexpr u64 mask = size_mask(S);
+    constexpr u64 msb = sign_bit(S);
+    constexpr u32 bits = size_bits(S);
+
+    const u64 a = dst & mask;
+    const u64 b = src & mask;
+    const u64 sum = a + b;
+    const u32 res = static_cast<u32>(sum & mask);
+
+    const bool carry = (sum >> bits) != 0ULL;
+    const bool overflow = (((a ^ sum) & (b ^ sum)) & msb) != 0ULL;
+
+    const u16 flags = static_cast<u16>(
+        ((res & msb) != 0ULL ? Registers::SR_N : 0U) |
+        (res == 0U ? Registers::SR_Z : 0U) |
+        (overflow ? Registers::SR_V : 0U) |
+        (carry ? (Registers::SR_C | Registers::SR_X) : 0U));
+    regs.sr = static_cast<u16>((regs.sr & ~Registers::SR_CCR) | flags);
+    return res;
+}
+
+template <Size S, bool UpdateX>
+u32 sub_with_flags_fast(Registers& regs, u32 src, u32 dst) noexcept
+{
+    constexpr u64 mask = size_mask(S);
+    constexpr u64 msb = sign_bit(S);
+
+    const u64 a = dst & mask;
+    const u64 b = src & mask;
+    const u64 diff = (a - b) & mask;
+    const u32 res = static_cast<u32>(diff);
+
+    const bool borrow = a < b;
+    const bool overflow = (((a ^ b) & (a ^ diff)) & msb) != 0ULL;
+
+    constexpr u16 clear_mask = UpdateX ? Registers::SR_CCR : static_cast<u16>(Registers::SR_N | Registers::SR_Z | Registers::SR_V | Registers::SR_C);
+    const u16 flags = static_cast<u16>(
+        ((res & msb) != 0ULL ? Registers::SR_N : 0U) |
+        (res == 0U ? Registers::SR_Z : 0U) |
+        (overflow ? Registers::SR_V : 0U) |
+        (borrow ? (UpdateX ? (Registers::SR_C | Registers::SR_X) : Registers::SR_C) : 0U));
+    regs.sr = static_cast<u16>((regs.sr & ~clear_mask) | flags);
+    return res;
+}
+} // namespace
+
+template <Size S>
+u32 Cpu::op_move_dn_dn(u16 op)
+{
+    const u8 src_reg = static_cast<u8>(op & 7U);
+    const u8 dst_reg = static_cast<u8>((op >> 9U) & 7U);
+    const u32 val = mask_value(regs_.d[src_reg], S);
+    write_dn_val<S>(regs_, dst_reg, val);
+    regs_.set_logic_flags(val, S);
+    return (S == Size::Long) ? 12U : 8U;
+}
+
+template <Size S>
+u32 Cpu::op_move_an_dn(u16 op)
+{
+    const u8 src_reg = static_cast<u8>(op & 7U);
+    const u8 dst_reg = static_cast<u8>((op >> 9U) & 7U);
+    const u32 val = mask_value(regs_.a[src_reg], S);
+    write_dn_val<S>(regs_, dst_reg, val);
+    regs_.set_logic_flags(val, S);
+    return (S == Size::Long) ? 12U : 8U;
+}
+
+template <Size S>
+u32 Cpu::op_move_imm_dn(u16 op)
+{
+    const u8 dst_reg = static_cast<u8>((op >> 9U) & 7U);
+    u32 val = 0U;
+    if constexpr (S == Size::Byte)
+    {
+        val = fetch16() & 0xFFU;
+    }
+    else if constexpr (S == Size::Word)
+    {
+        val = fetch16();
+    }
+    else
+    {
+        val = fetch32();
+    }
+    write_dn_val<S>(regs_, dst_reg, val);
+    regs_.set_logic_flags(val, S);
+    return (S == Size::Long) ? 12U : 8U;
+}
+
+template <Size S, u8 SrcMode>
+u32 Cpu::op_move_mem_dn(u16 op)
+{
+    const u8 src_reg = static_cast<u8>(op & 7U);
+    const u8 dst_reg = static_cast<u8>((op >> 9U) & 7U);
+    u32 addr = 0U;
+    if constexpr (SrcMode == 2U)
+    {
+        addr = regs_.a[src_reg];
+    }
+    else if constexpr (SrcMode == 3U)
+    {
+        addr = regs_.a[src_reg];
+        regs_.a[src_reg] += ea_step_bytes<S>(src_reg);
+    }
+    else if constexpr (SrcMode == 4U)
+    {
+        regs_.a[src_reg] -= ea_step_bytes<S>(src_reg);
+        addr = regs_.a[src_reg];
+    }
+    else if constexpr (SrcMode == 5U)
+    {
+        const i32 disp = static_cast<i16>(fetch16());
+        addr = mask_addr24(static_cast<u32>(static_cast<i32>(regs_.a[src_reg]) + disp));
+    }
+
+    u32 val = 0U;
+    if constexpr (S == Size::Byte)
+    {
+        val = read_mem8(addr);
+    }
+    else if constexpr (S == Size::Word)
+    {
+        val = read_mem16(addr, false);
+    }
+    else
+    {
+        val = read_mem32(addr, false);
+    }
+
+    write_dn_val<S>(regs_, dst_reg, val);
+    regs_.set_logic_flags(val, S);
+    return (S == Size::Long) ? 12U : 8U;
+}
+
+template <Size S, u8 DstMode>
+u32 Cpu::op_move_dn_mem(u16 op)
+{
+    const u8 src_reg = static_cast<u8>(op & 7U);
+    const u8 dst_reg = static_cast<u8>((op >> 9U) & 7U);
+    const u32 val = mask_value(regs_.d[src_reg], S);
+
+    u32 addr = 0U;
+    if constexpr (DstMode == 2U)
+    {
+        addr = regs_.a[dst_reg];
+    }
+    else if constexpr (DstMode == 3U)
+    {
+        addr = regs_.a[dst_reg];
+        regs_.a[dst_reg] += ea_step_bytes<S>(dst_reg);
+    }
+    else if constexpr (DstMode == 4U)
+    {
+        regs_.a[dst_reg] -= ea_step_bytes<S>(dst_reg);
+        addr = regs_.a[dst_reg];
+    }
+    else if constexpr (DstMode == 5U)
+    {
+        const i32 disp = static_cast<i16>(fetch16());
+        addr = mask_addr24(static_cast<u32>(static_cast<i32>(regs_.a[dst_reg]) + disp));
+    }
+
+    if constexpr (S == Size::Byte)
+    {
+        write_mem8(addr, static_cast<u8>(val));
+    }
+    else if constexpr (S == Size::Word)
+    {
+        write_mem16(addr, static_cast<u16>(val));
+    }
+    else
+    {
+        write_mem32(addr, val);
+    }
+
+    regs_.set_logic_flags(val, S);
+    return (S == Size::Long) ? 12U : 8U;
+}
+
+template <Size S>
+u32 Cpu::op_move_postinc_postinc(u16 op)
+{
+    const u8 src_reg = static_cast<u8>(op & 7U);
+    const u8 dst_reg = static_cast<u8>((op >> 9U) & 7U);
+
+    const u32 src_addr = regs_.a[src_reg];
+    regs_.a[src_reg] += ea_step_bytes<S>(src_reg);
+    u32 val = 0U;
+    if constexpr (S == Size::Byte)
+    {
+        val = read_mem8(src_addr);
+    }
+    else if constexpr (S == Size::Word)
+    {
+        val = read_mem16(src_addr, false);
+    }
+    else
+    {
+        val = read_mem32(src_addr, false);
+    }
+
+    const u32 dst_addr = regs_.a[dst_reg];
+    regs_.a[dst_reg] += ea_step_bytes<S>(dst_reg);
+    if constexpr (S == Size::Byte)
+    {
+        write_mem8(dst_addr, static_cast<u8>(val));
+    }
+    else if constexpr (S == Size::Word)
+    {
+        write_mem16(dst_addr, static_cast<u16>(val));
+    }
+    else
+    {
+        write_mem32(dst_addr, val);
+    }
+
+    regs_.set_logic_flags(val, S);
+    return (S == Size::Long) ? 12U : 8U;
+}
+
+template <Size S>
+u32 Cpu::op_add_dn_dn(u16 op)
+{
+    const u8 dn = static_cast<u8>((op >> 9U) & 7U);
+    const u8 src = static_cast<u8>(op & 7U);
+    const u32 res = add_with_flags_fast<S>(regs_, regs_.d[src], regs_.d[dn]);
+    write_dn_val<S>(regs_, dn, res);
+    return (S == Size::Long) ? 8U : 4U;
+}
+
+template <Size S>
+u32 Cpu::op_sub_dn_dn(u16 op)
+{
+    const u8 dn = static_cast<u8>((op >> 9U) & 7U);
+    const u8 src = static_cast<u8>(op & 7U);
+    const u32 res = sub_with_flags_fast<S, true>(regs_, regs_.d[src], regs_.d[dn]);
+    write_dn_val<S>(regs_, dn, res);
+    return (S == Size::Long) ? 8U : 4U;
+}
+
+template <Size S>
+u32 Cpu::op_cmp_dn_dn(u16 op)
+{
+    const u8 dn = static_cast<u8>((op >> 9U) & 7U);
+    const u8 src = static_cast<u8>(op & 7U);
+    (void)sub_with_flags_fast<S, false>(regs_, regs_.d[src], regs_.d[dn]);
+    return (S == Size::Long) ? 6U : 4U;
+}
+
+template <Size S>
+u32 Cpu::op_addq_dn(u16 op)
+{
+    const u8 reg = static_cast<u8>(op & 7U);
+    const u32 imm_raw = (op >> 9U) & 7U;
+    const u32 imm = (imm_raw == 0U) ? 8U : imm_raw;
+    const u32 res = add_with_flags_fast<S>(regs_, imm, regs_.d[reg]);
+    write_dn_val<S>(regs_, reg, res);
+    return (S == Size::Long) ? 8U : 4U;
+}
+
+template <Size S>
+u32 Cpu::op_subq_dn(u16 op)
+{
+    const u8 reg = static_cast<u8>(op & 7U);
+    const u32 imm_raw = (op >> 9U) & 7U;
+    const u32 imm = (imm_raw == 0U) ? 8U : imm_raw;
+    const u32 res = sub_with_flags_fast<S, true>(regs_, imm, regs_.d[reg]);
+    write_dn_val<S>(regs_, reg, res);
+    return (S == Size::Long) ? 8U : 4U;
+}
+
+u32 Cpu::op_addq_an(u16 op)
+{
+    const u8 reg = static_cast<u8>(op & 7U);
+    const u32 imm_raw = (op >> 9U) & 7U;
+    const u32 imm = (imm_raw == 0U) ? 8U : imm_raw;
+    regs_.a[reg] += imm;
+    return 8U;
+}
+
+u32 Cpu::op_subq_an(u16 op)
+{
+    const u8 reg = static_cast<u8>(op & 7U);
+    const u32 imm_raw = (op >> 9U) & 7U;
+    const u32 imm = (imm_raw == 0U) ? 8U : imm_raw;
+    regs_.a[reg] -= imm;
+    return 8U;
+}
+
+u32 Cpu::op_bra_short(u16 op)
+{
+    const i8 disp = static_cast<i8>(op & 0xFFU);
+    regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(regs_.pc) + disp));
+    return 10U;
+}
+
+u32 Cpu::op_bra_word(u16)
+{
+    const u32 base = regs_.pc;
+    const i16 disp = static_cast<i16>(fetch16());
+    regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(base) + disp));
+    return 10U;
+}
+
+u32 Cpu::op_bsr_short(u16 op)
+{
+    const u32 base = regs_.pc;
+    const i8 disp = static_cast<i8>(op & 0xFFU);
+    push32(base);
+    regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(base) + disp));
+    return 18U;
+}
+
+u32 Cpu::op_bsr_word(u16)
+{
+    const u32 base = regs_.pc;
+    const i16 disp = static_cast<i16>(fetch16());
+    push32(regs_.pc);
+    regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(base) + disp));
+    return 18U;
+}
+
+template <Condition CC>
+u32 Cpu::op_bcc_short(u16 op)
+{
+    if (regs_.eval_condition_static<CC>())
+    {
+        const i8 disp = static_cast<i8>(op & 0xFFU);
+        regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(regs_.pc) + disp));
+        return 10U;
+    }
+    return 8U;
+}
+
+template <Condition CC>
+u32 Cpu::op_bcc_word(u16)
+{
+    const u32 base = regs_.pc;
+    const i16 disp = static_cast<i16>(fetch16());
+    if (regs_.eval_condition_static<CC>())
+    {
+        regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(base) + disp));
+        return 10U;
+    }
+    return 12U;
+}
+
+u32 Cpu::op_dbra(u16 op)
+{
+    const u8 reg = static_cast<u8>(op & 7U);
+    const u32 base = regs_.pc;
+    const i16 disp = static_cast<i16>(fetch16());
+
+    const u16 count = static_cast<u16>((regs_.d[reg] & 0xFFFFU) - 1U);
+    regs_.d[reg] = (regs_.d[reg] & 0xFFFF'0000U) | count;
+
+    if (count != 0xFFFFU)
+    {
+        regs_.pc = mask_addr24(static_cast<u32>(static_cast<i32>(base) + disp));
+        return 10U;
+    }
+    return 14U;
 }
 
 u32 Cpu::calc_brief_index(u32 base_addr)
@@ -678,7 +1104,167 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
                 }
                 else if (is_data_alterable_ea(dst_mode, dst_reg))
                 {
-                    table[i] = &Cpu::op_move;
+                    if (top == 0x1U)
+                    {
+                        if (dst_mode == 0U && ea_mode == 0U)
+                        {
+                            table[i] = &Cpu::op_move_dn_dn<Size::Byte>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 2U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Byte, 2U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Byte, 3U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 4U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Byte, 4U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 5U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Byte, 5U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 7U && ea_reg == 4U)
+                        {
+                            table[i] = &Cpu::op_move_imm_dn<Size::Byte>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 2U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Byte, 2U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Byte, 3U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 4U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Byte, 4U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 5U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Byte, 5U>;
+                        }
+                        else if (ea_mode == 3U && dst_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_postinc_postinc<Size::Byte>;
+                        }
+                        else
+                        {
+                            table[i] = &Cpu::op_move;
+                        }
+                    }
+                    else if (top == 0x3U)
+                    {
+                        if (dst_mode == 0U && ea_mode == 0U)
+                        {
+                            table[i] = &Cpu::op_move_dn_dn<Size::Word>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 1U)
+                        {
+                            table[i] = &Cpu::op_move_an_dn<Size::Word>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 2U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Word, 2U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Word, 3U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 4U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Word, 4U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 5U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Word, 5U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 7U && ea_reg == 4U)
+                        {
+                            table[i] = &Cpu::op_move_imm_dn<Size::Word>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 2U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Word, 2U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Word, 3U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 4U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Word, 4U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 5U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Word, 5U>;
+                        }
+                        else if (ea_mode == 3U && dst_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_postinc_postinc<Size::Word>;
+                        }
+                        else
+                        {
+                            table[i] = &Cpu::op_move;
+                        }
+                    }
+                    else
+                    {
+                        if (dst_mode == 0U && ea_mode == 0U)
+                        {
+                            table[i] = &Cpu::op_move_dn_dn<Size::Long>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 1U)
+                        {
+                            table[i] = &Cpu::op_move_an_dn<Size::Long>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 2U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Long, 2U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Long, 3U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 4U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Long, 4U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 5U)
+                        {
+                            table[i] = &Cpu::op_move_mem_dn<Size::Long, 5U>;
+                        }
+                        else if (dst_mode == 0U && ea_mode == 7U && ea_reg == 4U)
+                        {
+                            table[i] = &Cpu::op_move_imm_dn<Size::Long>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 2U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Long, 2U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Long, 3U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 4U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Long, 4U>;
+                        }
+                        else if (ea_mode == 0U && dst_mode == 5U)
+                        {
+                            table[i] = &Cpu::op_move_dn_mem<Size::Long, 5U>;
+                        }
+                        else if (ea_mode == 3U && dst_mode == 3U)
+                        {
+                            table[i] = &Cpu::op_move_postinc_postinc<Size::Long>;
+                        }
+                        else
+                        {
+                            table[i] = &Cpu::op_move;
+                        }
+                    }
                 }
             }
             break;
@@ -867,7 +1453,7 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
             {
                 if (ea_mode == 1U)
                 {
-                    table[i] = &Cpu::op_dbcc;
+                    table[i] = ((op & 0x0F00U) == 0x0100U) ? &Cpu::op_dbra : &Cpu::op_dbcc;
                 }
                 else if (is_data_alterable_ea(ea_mode, ea_reg))
                 {
@@ -876,10 +1462,29 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
             }
             else if (sz <= 2U)
             {
-                const bool ea_ok = (ea_mode == 1U) ? (sz != 0U) : is_data_alterable_ea(ea_mode, ea_reg);
-                if (ea_ok)
+                const bool is_subq = (op & 0x0100U) != 0U;
+                if (ea_mode == 1U && sz != 0U)
                 {
-                    table[i] = ((op & 0x0100U) == 0U) ? &Cpu::op_addq : &Cpu::op_subq;
+                    table[i] = is_subq ? &Cpu::op_subq_an : &Cpu::op_addq_an;
+                }
+                else if (ea_mode == 0U)
+                {
+                    if (sz == 0U)
+                    {
+                        table[i] = is_subq ? &Cpu::op_subq_dn<Size::Byte> : &Cpu::op_addq_dn<Size::Byte>;
+                    }
+                    else if (sz == 1U)
+                    {
+                        table[i] = is_subq ? &Cpu::op_subq_dn<Size::Word> : &Cpu::op_addq_dn<Size::Word>;
+                    }
+                    else
+                    {
+                        table[i] = is_subq ? &Cpu::op_subq_dn<Size::Long> : &Cpu::op_addq_dn<Size::Long>;
+                    }
+                }
+                else if (ea_mode != 1U && is_data_alterable_ea(ea_mode, ea_reg))
+                {
+                    table[i] = is_subq ? &Cpu::op_subq : &Cpu::op_addq;
                 }
             }
             break;
@@ -887,17 +1492,60 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
         case 0x6U:
         {
             const u8 cc = static_cast<u8>((op >> 8U) & 0xFU);
-            if (cc == 0U)
+            const bool is_short = (op & 0xFFU) != 0U;
+            switch (cc)
             {
-                table[i] = &Cpu::op_bra;
-            }
-            else if (cc == 1U)
-            {
-                table[i] = &Cpu::op_bsr;
-            }
-            else
-            {
+            case 0U:
+                table[i] = is_short ? &Cpu::op_bra_short : &Cpu::op_bra_word;
+                break;
+            case 1U:
+                table[i] = is_short ? &Cpu::op_bsr_short : &Cpu::op_bsr_word;
+                break;
+            case 2U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::HI> : &Cpu::op_bcc_word<Condition::HI>;
+                break;
+            case 3U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::LS> : &Cpu::op_bcc_word<Condition::LS>;
+                break;
+            case 4U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::CC> : &Cpu::op_bcc_word<Condition::CC>;
+                break;
+            case 5U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::CS> : &Cpu::op_bcc_word<Condition::CS>;
+                break;
+            case 6U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::NE> : &Cpu::op_bcc_word<Condition::NE>;
+                break;
+            case 7U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::EQ> : &Cpu::op_bcc_word<Condition::EQ>;
+                break;
+            case 8U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::VC> : &Cpu::op_bcc_word<Condition::VC>;
+                break;
+            case 9U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::VS> : &Cpu::op_bcc_word<Condition::VS>;
+                break;
+            case 10U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::PL> : &Cpu::op_bcc_word<Condition::PL>;
+                break;
+            case 11U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::MI> : &Cpu::op_bcc_word<Condition::MI>;
+                break;
+            case 12U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::GE> : &Cpu::op_bcc_word<Condition::GE>;
+                break;
+            case 13U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::LT> : &Cpu::op_bcc_word<Condition::LT>;
+                break;
+            case 14U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::GT> : &Cpu::op_bcc_word<Condition::GT>;
+                break;
+            case 15U:
+                table[i] = is_short ? &Cpu::op_bcc_short<Condition::LE> : &Cpu::op_bcc_word<Condition::LE>;
+                break;
+            default:
                 table[i] = &Cpu::op_bcc;
+                break;
             }
             break;
         }
@@ -961,7 +1609,16 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
                 const bool ea_ok = (opmode == 0U) ? is_data_ea(ea_mode, ea_reg) : is_valid_ea(ea_mode, ea_reg);
                 if (ea_ok)
                 {
-                    table[i] = &Cpu::op_sub;
+                    if (ea_mode == 0U)
+                    {
+                        table[i] = (opmode == 0U)
+                            ? &Cpu::op_sub_dn_dn<Size::Byte>
+                            : ((opmode == 1U) ? &Cpu::op_sub_dn_dn<Size::Word> : &Cpu::op_sub_dn_dn<Size::Long>);
+                    }
+                    else
+                    {
+                        table[i] = &Cpu::op_sub;
+                    }
                 }
             }
             else if (opmode >= 4U && opmode <= 6U)
@@ -990,7 +1647,16 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
                 const bool ea_ok = (opmode == 0U) ? is_data_ea(ea_mode, ea_reg) : is_valid_ea(ea_mode, ea_reg);
                 if (ea_ok)
                 {
-                    table[i] = &Cpu::op_cmp;
+                    if (ea_mode == 0U)
+                    {
+                        table[i] = (opmode == 0U)
+                            ? &Cpu::op_cmp_dn_dn<Size::Byte>
+                            : ((opmode == 1U) ? &Cpu::op_cmp_dn_dn<Size::Word> : &Cpu::op_cmp_dn_dn<Size::Long>);
+                    }
+                    else
+                    {
+                        table[i] = &Cpu::op_cmp;
+                    }
                 }
             }
             else if (opmode >= 4U && opmode <= 6U)
@@ -1062,7 +1728,16 @@ void Cpu::populate_dispatch_table(std::array<Handler, 65536>& table)
                 const bool ea_ok = (opmode == 0U) ? is_data_ea(ea_mode, ea_reg) : is_valid_ea(ea_mode, ea_reg);
                 if (ea_ok)
                 {
-                    table[i] = &Cpu::op_add;
+                    if (ea_mode == 0U)
+                    {
+                        table[i] = (opmode == 0U)
+                            ? &Cpu::op_add_dn_dn<Size::Byte>
+                            : ((opmode == 1U) ? &Cpu::op_add_dn_dn<Size::Word> : &Cpu::op_add_dn_dn<Size::Long>);
+                    }
+                    else
+                    {
+                        table[i] = &Cpu::op_add;
+                    }
                 }
             }
             else if (opmode >= 4U && opmode <= 6U)

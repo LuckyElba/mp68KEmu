@@ -1,7 +1,9 @@
 #include "m68k/bus.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -9,6 +11,46 @@ namespace m68k
 {
 namespace
 {
+u16 load_be16_fast(const u8* p) noexcept
+{
+    u16 v = 0U;
+    std::memcpy(&v, p, sizeof(v));
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        v = std::byteswap(v);
+    }
+    return v;
+}
+
+u32 load_be32_fast(const u8* p) noexcept
+{
+    u32 v = 0U;
+    std::memcpy(&v, p, sizeof(v));
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        v = std::byteswap(v);
+    }
+    return v;
+}
+
+void store_be16_fast(u8* p, u16 v) noexcept
+{
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        v = std::byteswap(v);
+    }
+    std::memcpy(p, &v, sizeof(v));
+}
+
+void store_be32_fast(u8* p, u32 v) noexcept
+{
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        v = std::byteswap(v);
+    }
+    std::memcpy(p, &v, sizeof(v));
+}
+
 std::expected<u8, std::string> parse_hex_byte(std::string_view sv)
 {
     if (sv.size() < 2)
@@ -57,6 +99,29 @@ FlatMemoryBus::FlatMemoryBus(u32 ram_size, bool enable_uart)
     {
         std::putchar(static_cast<unsigned char>(ch));
     };
+    refresh_fast_view();
+}
+
+void FlatMemoryBus::refresh_fast_view() noexcept
+{
+    u32 limit = static_cast<u32>(ram_.size());
+    if (enable_uart_ && UartTxAddr < limit)
+    {
+        limit = UartTxAddr;
+    }
+    for (const auto& r : roms_)
+    {
+        if (!r.data.empty() && r.base < limit)
+        {
+            limit = r.base;
+        }
+    }
+
+    const u32 overlay_start = (boot_overlay_active_ && boot_rom_idx_.has_value()) ? 8U : 0U;
+    fast_view_.ram = ram_.empty() ? nullptr : ram_.data();
+    fast_view_.ram_limit = limit;
+    fast_view_.read_start = overlay_start;
+    fast_view_.write_start = overlay_start;
 }
 
 bool FlatMemoryBus::is_uart_addr(u32 addr24) const noexcept
@@ -151,6 +216,10 @@ u8 FlatMemoryBus::read8(u32 addr)
 u16 FlatMemoryBus::read16(u32 addr)
 {
     const u32 a = mask_addr24(addr);
+    if (a >= fast_view_.read_start && (a + 2U) <= fast_view_.ram_limit) [[likely]]
+    {
+        return load_be16_fast(fast_view_.ram + a);
+    }
     if (is_uart_addr(a))
     {
         const u8 hi = read8(a);
@@ -163,8 +232,13 @@ u16 FlatMemoryBus::read16(u32 addr)
 
 u32 FlatMemoryBus::read32(u32 addr)
 {
-    const u32 hi = read16(addr);
-    const u32 lo = read16(addr + 2U);
+    const u32 a = mask_addr24(addr);
+    if (a >= fast_view_.read_start && (a + 4U) <= fast_view_.ram_limit) [[likely]]
+    {
+        return load_be32_fast(fast_view_.ram + a);
+    }
+    const u32 hi = read16(a);
+    const u32 lo = read16(a + 2U);
     return (hi << 16U) | lo;
 }
 
@@ -188,6 +262,7 @@ void FlatMemoryBus::write8(u32 addr, u8 val)
     if (boot_overlay_active_ && a < 8U)
     {
         boot_overlay_active_ = false;
+        refresh_fast_view();
     }
 
     if (a < ram_.size())
@@ -199,6 +274,11 @@ void FlatMemoryBus::write8(u32 addr, u8 val)
 void FlatMemoryBus::write16(u32 addr, u16 val)
 {
     const u32 a = mask_addr24(addr);
+    if (a >= fast_view_.write_start && (a + 2U) <= fast_view_.ram_limit) [[likely]]
+    {
+        store_be16_fast(fast_view_.ram + a, val);
+        return;
+    }
     const u8 hi = static_cast<u8>((val >> 8U) & 0xFFU);
     const u8 lo = static_cast<u8>(val & 0xFFU);
     write8(a, hi);
@@ -207,8 +287,14 @@ void FlatMemoryBus::write16(u32 addr, u16 val)
 
 void FlatMemoryBus::write32(u32 addr, u32 val)
 {
-    write16(addr, static_cast<u16>((val >> 16U) & 0xFFFFU));
-    write16(addr + 2U, static_cast<u16>(val & 0xFFFFU));
+    const u32 a = mask_addr24(addr);
+    if (a >= fast_view_.write_start && (a + 4U) <= fast_view_.ram_limit) [[likely]]
+    {
+        store_be32_fast(fast_view_.ram + a, val);
+        return;
+    }
+    write16(a, static_cast<u16>((val >> 16U) & 0xFFFFU));
+    write16(a + 2U, static_cast<u16>(val & 0xFFFFU));
 }
 
 u8 FlatMemoryBus::peek8(u32 addr) const
@@ -229,8 +315,13 @@ u8 FlatMemoryBus::peek8(u32 addr) const
 
 u16 FlatMemoryBus::peek16(u32 addr) const
 {
-    const u8 hi = peek8(addr);
-    const u8 lo = peek8(addr + 1U);
+    const u32 a = mask_addr24(addr);
+    if (a >= fast_view_.read_start && (a + 2U) <= fast_view_.ram_limit) [[likely]]
+    {
+        return load_be16_fast(fast_view_.ram + a);
+    }
+    const u8 hi = peek8(a);
+    const u8 lo = peek8(a + 1U);
     return static_cast<u16>((static_cast<u16>(hi) << 8U) | lo);
 }
 
@@ -456,6 +547,7 @@ void FlatMemoryBus::mount_rom(u32 base_addr, std::span<const u8> data, std::stri
 {
     const u32 base = mask_addr24(base_addr);
     roms_.push_back(RomRegion{base, std::vector<u8>(data.begin(), data.end()), std::move(name)});
+    refresh_fast_view();
 }
 
 std::expected<u32, std::string> FlatMemoryBus::mount_rom_file(u32 base_addr, const std::filesystem::path& path)
@@ -488,6 +580,7 @@ void FlatMemoryBus::mount_boot_rom(u32 base_addr, std::span<const u8> data, std:
     mount_rom(base_addr, data, std::move(name));
     boot_rom_idx_ = roms_.size() - 1U;
     boot_overlay_active_ = true;
+    refresh_fast_view();
 }
 
 std::expected<u32, std::string> FlatMemoryBus::mount_boot_rom_file(u32 base_addr, const std::filesystem::path& path)
@@ -499,6 +592,7 @@ std::expected<u32, std::string> FlatMemoryBus::mount_boot_rom_file(u32 base_addr
     }
     boot_rom_idx_ = roms_.size() - 1U;
     boot_overlay_active_ = true;
+    refresh_fast_view();
     return res;
 }
 

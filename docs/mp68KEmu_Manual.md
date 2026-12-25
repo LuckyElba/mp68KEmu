@@ -34,11 +34,17 @@ Comprehensive reference for **mp68KEmu**, the standalone C++23 Motorola 68000 (`
    - [CMake Integration & Headers](#81-cmake-integration--headers)
    - [Example A: Embedding `FlatMemoryBus` & `Cpu`](#82-example-a-embedding-flatmemorybus--cpu)
    - [Example B: Custom `m68k::Bus` & Vectored Interrupt](#83-example-b-custom-m68kbus--vectored-interrupt)
-9. [Building, Testing & Workflow with `mp68Kasm`](#9-building-testing--workflow-with-mp68kasm)
-   - [Building & CMake Presets](#91-building--cmake-presets)
-   - [Unit Test Suite (`mp68k_emu_tests`)](#92-unit-test-suite-mp68k_emu_tests)
-   - [End-to-End Workflow with `mp68Kasm`](#93-end-to-end-workflow-with-mp68kasm)
-10. [Troubleshooting & Common Pitfalls](#10-troubleshooting--common-pitfalls)
+9. [Performance Architecture & Optimizations](#9-performance-architecture--optimizations)
+   - [Direct RAM Fast Path (`FastMemoryView`)](#91-direct-ram-fast-path-fastmemoryview)
+   - [Outer-Loop Fault Handling & Combined Event Guard](#92-outer-loop-fault-handling--combined-event-guard)
+   - [Specialized Hot Opcode Handlers & Branchless CCR](#93-specialized-hot-opcode-handlers--branchless-ccr)
+   - [Whole-Program Optimization (LTCG)](#94-whole-program-optimization-ltcg)
+   - [Benchmark Results](#95-benchmark-results)
+10. [Building, Testing & Workflow with `mp68Kasm`](#10-building-testing--workflow-with-mp68kasm)
+    - [Building & CMake Presets](#101-building--cmake-presets)
+    - [Unit Test Suite (`mp68k_emu_tests`)](#102-unit-test-suite-mp68k_emu_tests)
+    - [End-to-End Workflow with `mp68Kasm`](#103-end-to-end-workflow-with-mp68kasm)
+11. [Troubleshooting & Common Pitfalls](#11-troubleshooting--common-pitfalls)
 
 ---
 
@@ -57,7 +63,7 @@ Comprehensive reference for **mp68KEmu**, the standalone C++23 Motorola 68000 (`
 | :--- | :--- | :--- | :--- |
 | `mp68k_core` | Static library | `include/m68k/{bus,cpu,disassembler,registers,types}.hpp`, `src/{bus,cpu,disassembler,ops_arith,ops_branch,ops_data,ops_logic}.cpp` | Embeddable MC68000 CPU core, bus, and disassembler |
 | `mp68k_emu` | Executable | `src/main.cpp` | Portable CLI runner & interactive `m68k>` monitor |
-| `mp68k_emu_tests` | Executable | `tests/{test_harness.hpp,test_main.cpp,test_core.cpp,test_ops.cpp,test_programs.cpp}` | Unit test suite (12 tests via CTest) |
+| `mp68k_emu_tests` | Executable | `tests/{test_harness.hpp,test_main.cpp,test_core.cpp,test_ops.cpp,test_programs.cpp}` | Unit test suite (15 tests via CTest) |
 
 ---
 
@@ -517,9 +523,64 @@ private:
 
 ---
 
-## 9. Building, Testing & Workflow with `mp68Kasm`
+## 9. Performance Architecture & Optimizations
 
-### 9.1 Building & CMake Presets
+`mp68KEmu` includes a targeted fast-path interpreter architecture that increases throughput by **>4×** over a naive virtual-bus interpreter while preserving exact MC68000 behavior, cycle counts, exception semantics, and full backward compatibility with custom `m68k::Bus` subclasses.
+
+### 9.1 Direct RAM Fast Path (`FastMemoryView`)
+
+- `m68k::Bus` exposes an optional, defaulted virtual hook:
+  ```cpp
+  struct FastMemoryView
+  {
+      u8* ram{nullptr};
+      u32 ram_limit{0};
+      u32 read_start{0};
+      u32 write_start{0};
+  };
+
+  virtual const FastMemoryView* fast_memory_view() const noexcept { return nullptr; }
+  ```
+- `FlatMemoryBus` maintains `fast_view_`, automatically bounded by RAM size, UART base (`$FF0000` when enabled), and the lowest mounted ROM base address. While the Boot ROM reset overlay is active, `read_start` and `write_start` are raised to `8` so low-vector accesses go through the slow path; the very first write below `$000008` disables the overlay and refreshes `fast_view_` back to `0`.
+- `Cpu` caches `const FastMemoryView* fast_mem_` at construction. All inline helpers (`read_mem8/16/32`, `write_mem8/16/32`, `fetch16`, `fetch32`) perform a single bounds check plus `std::memcpy` and `std::byteswap` (zero virtual calls and zero byte-by-byte chaining). Any out-of-window access (ROM, UART, Boot overlay) falls back transparently to `bus_`.
+- Custom `Bus` subclasses that do not override `fast_memory_view()` automatically return `nullptr` and continue working with no changes.
+
+### 9.2 Outer-Loop Fault Handling & Combined Event Guard
+
+- `Cpu::run_cycles()` and `Cpu::run_instructions()` cache `dispatch_table()` outside the loop and move `try { ... } catch (const AddressErrorFault&)` out of the per-instruction path so the compiler can optimize cleanly across instructions.
+- Odd-address checks call a cold `[[noreturn]] Cpu::throw_address_error(...)` helper marked `[[unlikely]]`, keeping the inline fast path compact.
+- Inside the inner loop, a single combined guard checks `halted_ || stopped_ || pending_ipl_ != 0U || regs_.t()`. When false (the normal execution path), the loop fetches and dispatches immediately without separate IRQ, `STOP`, `HALT`, or `Trace` branches.
+- CLI `--run` mode (without `--trace`) calls `cpu.run_cycles()` directly so headless runs benefit from the tight loop.
+- On `AddressErrorFault`, the outer `catch` stacks the exact 14-byte Group-0 frame (50 cycles) and halts on double fault; `run_cycles()` also exits immediately on `STOP` when `pending_ipl_ == 0` so cycle counts remain exact to the single cycle.
+
+### 9.3 Specialized Hot Opcode Handlers & Branchless CCR
+
+- **Compile-time specialized handlers** (instantiated directly in `cpu.cpp` and wired into the 65,536-entry dispatch table):
+  - `MOVE.{B,W,L}`: `Dn,Dn`, `An,Dn` (`.W`/`.L`), `#imm,Dn`, `(An)`/`(An)+`/`-(An)`/`d16(An)` ↔ `Dn`, and `(An)+,(Am)+` (preserving the `A7` byte ±2 alignment rule).
+  - Arithmetic: `ADD`/`SUB`/`CMP` `Dn,Dn`, `ADDQ`/`SUBQ` on `Dn` and `An`.
+  - Control flow: `BRA.S`/`BRA.W`, `BSR.S`/`BSR.W`, `Bcc.S`/`Bcc.W` (all 14 conditions via compile-time `eval_condition_static<CC>()`), and `DBRA`/`DBF`.
+- **Branchless CCR updates**: `set_nz`, `set_logic_flags`, `add_with_flags`, and `sub_with_flags` update `SR` with a single mask+OR write instead of 2–5 separate `set_flag` calls.
+
+### 9.4 Whole-Program Optimization (LTCG)
+
+- In `CMakeLists.txt`, Release builds on MSVC automatically enable `/GL` (Whole Program Optimization) and `/LTCG` (Link-Time Code Generation) across `mp68k_core`, `mp68k_emu`, and `mp68k_emu_tests`, allowing cross-translation-unit inlining between the bus, CPU core, and opcode handlers.
+
+### 9.5 Benchmark Results
+
+Measured with the same pure-MC68000 mixed workload (`bench.srec`: 40,000 iterations of `MOVE.L (An)+,(Am)+` buffer copy, `MOVE.W`/`ADD.L`/`SUB.L`/`CMP.L`/`BGE.S`/`BRA.S` ALU loop, `DBRA`, and `BSR.S`/`RTS` calls — **950,327,736 cycles** total, Release x64 MSVC 19.52):
+
+| Build | Run 1 | Run 2 | Run 3 | Median | Effective Speed | Final State |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Baseline** (virtual bus, per-step `try`/`catch`, generic handlers) | `1260.42 ms` | `1260.82 ms` | `1256.13 ms` | **`1260.42 ms`** | **~754 MHz** | `PC=001070 D0=3A445C00 D1=01FE8000 Cycles=950327736` |
+| **Upgraded** (`FastMemoryView` + `byteswap`, outer `try`, specialized ops, `/GL`+`/LTCG`) | `373.53 ms` | `299.14 ms` | `290.55 ms` | **`299.14 ms`** | **~3.18 GHz** *(best: ~3.27 GHz)* | `PC=001070 D0=3A445C00 D1=01FE8000 Cycles=950327736` |
+
+- **Speedup**: **4.21×** median (**4.34×** best run) with **bit-identical registers and exact cycle counts**.
+
+---
+
+## 10. Building, Testing & Workflow with `mp68Kasm`
+
+### 10.1 Building & CMake Presets
 
 Requires CMake 3.25+ and a C++23 compiler (presets defined in `CMakePresets.json`):
 
@@ -534,17 +595,17 @@ cmake --preset msvc-release
 cmake --build --preset msvc-release
 ```
 
-### 9.2 Unit Test Suite (`mp68k_emu_tests`)
+### 10.2 Unit Test Suite (`mp68k_emu_tests`)
 
 Run directly via `.\build\Release\mp68k_emu_tests.exe` or `ctest`:
 
 | File | Tests | Coverage |
 | :--- | :--- | :--- |
-| `test_core.cpp` | `BusBigEndianAndMasking`<br>`BusSrecLoader`<br>`SupervisorAndUserStackSwitching`<br>`AllAddressingModesAndA7ByteRule`<br>`AddressErrorAndDoubleFaultHalt`<br>`PrivilegeViolationTraceAndInterrupts` | Big-endian bus, 24-bit masking, S-Record loading, `SSP`/`USP` swap, all 12 addressing modes + `A7` `.B` ±2 rule, Address Error 14-byte frame & double-fault halt, Privilege/Trace/IRQ/NMI |
+| `test_core.cpp` | `BusBigEndianAndMasking`<br>`BusSrecLoader`<br>`SupervisorAndUserStackSwitching`<br>`AllAddressingModesAndA7ByteRule`<br>`AddressErrorAndDoubleFaultHalt`<br>`PrivilegeViolationTraceAndInterrupts`<br>`FastMemoryPathAndBootOverlayCoherence`<br>`SpecializedOpcodeEquivalence`<br>`CustomBusFallback` | Big-endian bus, 24-bit masking, S-Record loading, `SSP`/`USP` swap, all 12 addressing modes + `A7` `.B` ±2 rule, Address Error 14-byte frame & double-fault halt, Privilege/Trace/IRQ/NMI, `FastMemoryView` + Boot ROM overlay/ROM/UART coherence, specialized opcodes + `run_cycles()` odd-address fault parity, custom `Bus` subclass fallback |
 | `test_ops.cpp` | `DataMovementOps`<br>`ArithmeticAndBcdOps`<br>`LogicShiftBitAndBranchOps` | Instruction encoding, flags, edge cases, BCD, shifts/rotates, bit ops, branches, disassembler spot checks |
 | `test_programs.cpp` | `RecursiveFactorialProgram`<br>`BubbleSortProgram`<br>`UartTrapAndIrqIntegration` | Full multi-instruction programs, stack frames, UART TX/RX, `TRAP` handlers, IRQ wake-up from `STOP` |
 
-### 9.3 End-to-End Workflow with `mp68Kasm`
+### 10.3 End-to-End Workflow with `mp68Kasm`
 
 ```powershell
 # 1. Assemble source to Motorola S-Record
@@ -559,7 +620,7 @@ Run directly via `.\build\Release\mp68k_emu_tests.exe` or `ctest`:
 
 ---
 
-## 10. Troubleshooting & Common Pitfalls
+## 11. Troubleshooting & Common Pitfalls
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |

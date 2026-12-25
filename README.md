@@ -5,6 +5,7 @@ Standalone C++23 Motorola 68000 (`MC68000`) CPU core emulator, disassembler, RAM
 ## Features
 
 - **MC68000 CPU Core (`mp68k_core`)**: Full 68000 instruction set (`ops_data`, `ops_arith`, `ops_logic`, `ops_branch`), Supervisor/User stack switching, exception frames, and autovector/vectored interrupts.
+- **High-Throughput Fast Path**: Direct RAM `FastMemoryView` with `std::byteswap`, outer-loop fault handling with a combined event check, branchless CCR updates, compile-time specialized hot handlers (`MOVE`, `ADD`/`SUB`/`CMP`, `ADDQ`/`SUBQ`, `BRA`/`BSR`, `Bcc`, `DBRA`), and Release `/GL` + `/LTCG` (~4.2× faster, >3 GHz emulated MC68000 on a modern x64 desktop).
 - **Disassembler**: Decodes 68000 machine code directly from any `m68k::Bus`.
 - **Clean Memory Bus (`FlatMemoryBus`)**: Configurable 24-bit flat RAM (default 1 MiB), read-only ROM mounting, optional Boot ROM 8-byte reset vector overlay, raw binary & Motorola S-Record loaders, and minimal memory-mapped UART (`$FF0000` TX, `$FF0002` Status, `$FF0004` RX).
 - **Portable CLI & Interactive Monitor (`mp68k_emu`)**: Run binaries, S-Records, or ROM images headless with `--run`/`--trace`, or inspect/step interactively (`r`, `s`, `c`, `d`, `m`, `pc`, `reset`, `map`).
@@ -36,7 +37,7 @@ ctest --preset vs2026-release
 
 ## Documentation
 
-- [mp68KEmu User & Developer Manual](docs/mp68KEmu_Manual.md) — complete CLI, interactive monitor, MC68000 core, exceptions/interrupts, memory bus/UART, disassembler, and C++23 library API reference.
+- [mp68KEmu User & Developer Manual](docs/mp68KEmu_Manual.md) — complete CLI, interactive monitor, MC68000 core, exceptions/interrupts, memory bus/UART, disassembler, performance architecture & benchmarks, and C++23 library API reference.
 
 ## License
 

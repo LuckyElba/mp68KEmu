@@ -146,15 +146,88 @@ struct Registers
     void set_nz(u32 val, Size sz) noexcept
     {
         const u32 masked = mask_value(val, sz);
-        set_n((masked & sign_bit(sz)) != 0);
-        set_z(masked == 0);
+        const u16 nz = static_cast<u16>(
+            ((masked & sign_bit(sz)) != 0U ? SR_N : 0U) |
+            (masked == 0U ? SR_Z : 0U));
+        sr = static_cast<u16>((sr & ~(SR_N | SR_Z)) | nz);
     }
 
     void set_logic_flags(u32 val, Size sz) noexcept
     {
-        set_nz(val, sz);
-        set_v(false);
-        set_c(false);
+        const u32 masked = mask_value(val, sz);
+        const u16 nz = static_cast<u16>(
+            ((masked & sign_bit(sz)) != 0U ? SR_N : 0U) |
+            (masked == 0U ? SR_Z : 0U));
+        sr = static_cast<u16>((sr & ~(SR_N | SR_Z | SR_V | SR_C)) | nz);
+    }
+
+    template <Condition CC>
+    bool eval_condition_static() const noexcept
+    {
+        if constexpr (CC == Condition::T)
+        {
+            return true;
+        }
+        else if constexpr (CC == Condition::F)
+        {
+            return false;
+        }
+        else if constexpr (CC == Condition::HI)
+        {
+            return (sr & (SR_C | SR_Z)) == 0U;
+        }
+        else if constexpr (CC == Condition::LS)
+        {
+            return (sr & (SR_C | SR_Z)) != 0U;
+        }
+        else if constexpr (CC == Condition::CC)
+        {
+            return (sr & SR_C) == 0U;
+        }
+        else if constexpr (CC == Condition::CS)
+        {
+            return (sr & SR_C) != 0U;
+        }
+        else if constexpr (CC == Condition::NE)
+        {
+            return (sr & SR_Z) == 0U;
+        }
+        else if constexpr (CC == Condition::EQ)
+        {
+            return (sr & SR_Z) != 0U;
+        }
+        else if constexpr (CC == Condition::VC)
+        {
+            return (sr & SR_V) == 0U;
+        }
+        else if constexpr (CC == Condition::VS)
+        {
+            return (sr & SR_V) != 0U;
+        }
+        else if constexpr (CC == Condition::PL)
+        {
+            return (sr & SR_N) == 0U;
+        }
+        else if constexpr (CC == Condition::MI)
+        {
+            return (sr & SR_N) != 0U;
+        }
+        else if constexpr (CC == Condition::GE)
+        {
+            return n() == v();
+        }
+        else if constexpr (CC == Condition::LT)
+        {
+            return n() != v();
+        }
+        else if constexpr (CC == Condition::GT)
+        {
+            return !z() && (n() == v());
+        }
+        else
+        {
+            return z() || (n() != v());
+        }
     }
 
     bool eval_condition(Condition cc) const noexcept

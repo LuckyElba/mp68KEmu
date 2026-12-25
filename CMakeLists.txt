@@ -47,7 +47,14 @@ function(m68k_configure_target target_name)
             /EHsc
             /utf-8
             /D_CRT_SECURE_NO_WARNINGS
+            $<$<CONFIG:Release>:/GL>
         )
+        get_target_property(_target_type ${target_name} TYPE)
+        if(_target_type STREQUAL "STATIC_LIBRARY")
+            set_property(TARGET ${target_name} APPEND_STRING PROPERTY STATIC_LIBRARY_OPTIONS_RELEASE " /LTCG")
+        else()
+            target_link_options(${target_name} PRIVATE $<$<CONFIG:Release>:/LTCG>)
+        endif()
     else()
         target_compile_options(${target_name} PRIVATE
             -Wall
