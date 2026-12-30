@@ -35,6 +35,12 @@ ctest --preset vs2026-release
 .\build\Release\mp68k_emu.exe --boot-rom BOOT.ROM --rom-base E00000
 ```
 
+## Release History
+
+- **v1.1.1**: Fixed 32-bit `LEA`/`PEA` effective-address calculation (`Cpu::calc_control_ea`) to preserve the upper 8 bits instead of truncating to 24 bits (required by software such as Amiga Kickstart 2.04 `dos.library`, e.g. `PEA (-1).W` / `PEA $8000xxxx.L`), while keeping 24-bit masking on bus accesses and control transfers (`JMP`/`JSR`/branches/returns). Added regression tests and updated the manual.
+- **v1.1.0**: High-throughput fast-path upgrade (`FastMemoryView` + `std::byteswap`, outer-loop fault handling, specialized hot opcode handlers, and Release `/GL` + `/LTCG` — ~4.2× faster).
+- **v1.0.0**: Initial standalone MC68000 CPU core, disassembler, RAM/ROM/UART bus, interactive monitor, and unit test suite.
+
 ## Documentation
 
 - [mp68KEmu User & Developer Manual](docs/mp68KEmu_Manual.md) — complete CLI, interactive monitor, MC68000 core, exceptions/interrupts, memory bus/UART, disassembler, performance architecture & benchmarks, and C++23 library API reference.
