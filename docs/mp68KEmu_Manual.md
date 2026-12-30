@@ -206,7 +206,7 @@ Defined in [include/m68k/registers.hpp](../include/m68k/registers.hpp):
 
 Key hardware rules enforced:
 - **`A7` byte-access rule**: `(A7)+` and `-(A7)` increment/decrement `A7` by **`2` bytes** even when the operand size is `Size::Byte`, keeping the stack pointer word-aligned.
-- **24-bit address masking**: All effective addresses and bus accesses pass through `mask_addr24` (`addr & $00FFFFFF`).
+- **24-bit address masking & 32-bit `LEA`/`PEA`**: All bus accesses and control transfers (`JMP`, `JSR`, branches, returns) pass through `mask_addr24` (`addr & $00FFFFFF`). Control-address calculation for `LEA` and `PEA` (`calc_control_ea`) preserves the full 32-bit result without truncating the upper 8 bits.
 - **Word/longword alignment**: Any `Size::Word`, `Size::Long`, or instruction-fetch access at an odd address raises a Group-0 **Address Error** (`AddressErrorFault`, Vector 3).
 
 ### 4.3 Supported Instruction Set
